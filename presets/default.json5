@@ -126,7 +126,7 @@
   minimumReleaseAge: '14 days',
 
   // Dependabot の open-pull-requests-limit: 5 と同じ。
-  prConcurrentLimit: 5,
+  prConcurrentLimit: 10,
   prHourlyLimit: 0,
 
   labels: ['dependencies'],
