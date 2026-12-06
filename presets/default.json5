@@ -125,7 +125,7 @@
   // vulnerabilityAlerts と packageRules で null に戻している。
   minimumReleaseAge: '14 days',
 
-  // Dependabot の open-pull-requests-limit: 5 と同じ。
+  // リポジトリごとに同時にオープンできる Renovate の PR 数。
   prConcurrentLimit: 10,
   prHourlyLimit: 0,
 
