@@ -53,4 +53,4 @@ jobs:
     # 版のコメントは同じ行の末尾に置く。Renovate の github-actions マネージャは
     # そこからしかタグを読まない。前の行に書くと、どのタグの digest なのかを
     # 解決できず、v1 ではなくデフォルトブランチの先頭を追いにいく。
-    uses: tamura09/pr-review/.github/workflows/pr-review.yml@7134520f7a09b6fa65035c779fc03235b884f260 # v1
+    uses: tamura09/pr-review/.github/workflows/pr-review.yml@3998e2c0cb7b2b266a02af651fbc53c189b6af6b # v1
