@@ -149,7 +149,7 @@ jobs:
           "${RUNNER_TEMP}/lockfile-summary-venv/bin/pip" install --require-hashes --only-binary=:all: -r requirements.txt
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
@@ -278,7 +278,7 @@ jobs:
       # 書く。Renovate はそこからしかタグを読まず、前の行に書くとタグではなく
       # デフォルトブランチの先頭を追いにいく。
       - name: Renovate
-        uses: renovatebot/github-action@1376d90bcd3a4d4e7393ae762eea56ac684aee38 # v48.0.0
+        uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
         with:
           configurationFile: ${{ steps.lockfile_notes.outcome == 'success' && '.renovate-runtime.cjs' || 'config.js' }}
           token: ${{ steps.app_token.outputs.token }}
