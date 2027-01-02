@@ -16,8 +16,9 @@
 #
 # 使う action はすべてコミット SHA で固定する。共有プリセットの
 # helpers:pinGitHubActionDigests で全リポジトリがそうなるが、ここは特に、
-# Renovate を有効にした全リポジトリへ書き込める token を扱うので、タグの
-# 書き換えがそのままトークンの流出になる。checkout は config.js の中身を、
+# App の秘密鍵を扱うので、タグの書き換えがそのまま鍵の流出になる。各ジョブの token は
+# 1リポジトリに絞っているが、鍵からは Renovate を有効にした全リポジトリへ書き込める
+# token を作れる。checkout は config.js の中身を、
 # configure-aws-credentials は SSM への到達手段を、create-github-app-token は
 # 秘密鍵そのものを握っている。
 #
