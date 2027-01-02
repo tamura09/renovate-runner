@@ -30,6 +30,11 @@
 ## ログ
 
 Actions の履歴とログは public。対象リポジトリ名、認証情報、内部 URL を出力しない。
+
+- 対象の一覧は SSM の `/renovate/repositories` から読む。Actions の変数は step の env としてログに出るので使わない
+- matrix とジョブ名には連番だけを渡し、各ジョブが名前をマスクしてから使う
+- 未解決の依存脆弱性の有無は step の env / output に入れず、一時的な設定ファイルで Renovate に渡す
+
 手動実行を含め、workflow のログレベルは `info` に固定する。
 
 ## 更新方針

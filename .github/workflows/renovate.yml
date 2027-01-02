@@ -1,9 +1,9 @@
 # アカウント全体の依存更新をまとめて回す Renovate。
 #
-# 各リポジトリにワークフローは置かない。ここ1本が RENOVATE_REPOSITORIES に
+# 各リポジトリにワークフローは置かない。ここ1本が SSM の /renovate/repositories に
 # 載っているリポジトリを1つずつ別ジョブにして並列に見て、更新があれば PR を作る。
 #
-# 対象リポジトリの一覧は tamura09/terraform の github/ root が Actions の変数に書く。
+# 対象リポジトリの一覧は tamura09/terraform の github/ root が SSM に書く。
 # locals.tf の enable_renovate が true のリポジトリだけが載る。既定は無効。
 #
 # Renovate は GitHub App (tamura09-renovate) として動く。秘密鍵はこのリポジトリの
@@ -65,7 +65,6 @@ on:
 # App の installation token の権限で、GITHUB_TOKEN ではない。
 permissions:
   contents: read
-  id-token: write
 
 # 同時に2本のworkflow runは走らせない。run内のジョブはリポジトリが重複しないので
 # 並列にしてよい。別runが同じリポジトリを触ると PR が二重になる。
@@ -80,13 +79,20 @@ env:
   # app-id を deprecated にしていて、client-id を使う。
   RENOVATE_APP_CLIENT_ID: Iv23liMXUkOapjdcfgG4
   RENOVATE_APP_PRIVATE_KEY_PARAMETER: /renovate/app-private-key
+  # 対象リポジトリの一覧 (owner/name のカンマ区切り)。Actions の変数は step の env として
+  # public のログに出るので使わない。
+  TARGET_REPOSITORIES_PARAMETER: /renovate/repositories
 
 jobs:
   prepare:
     name: List Renovate repositories
     runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+      id-token: write
     outputs:
-      repositories: ${{ steps.repositories.outputs.repositories }}
+      indexes: ${{ steps.repositories.outputs.indexes }}
+      version: ${{ steps.repositories.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -101,27 +107,41 @@ jobs:
       # 1リポジトリ1ジョブにして同時実行数だけ max-parallel で絞ると、空いた枠から
       # 次のリポジトリを拾うワーカープールになる。全体の所要時間は、最も重い
       # 1リポジトリの時間まで縮む。
-      - name: Split the repository list
+      #
+      # ジョブ名と matrix の値は public の画面に出るので、渡すのは連番だけにする。
+      # 各ジョブが同じ一覧を SSM から読み、自分の番号のリポジトリを選ぶ。
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Number the repositories
         id: repositories
-        env:
-          RENOVATE_REPOSITORIES: ${{ vars.RENOVATE_REPOSITORIES }}
         run: |
           set -euo pipefail
 
-          if [ -z "${RENOVATE_REPOSITORIES}" ]; then
-            echo "::error::RENOVATE_REPOSITORIES が空です。" \
+          parameter="$(aws ssm get-parameter --name "${TARGET_REPOSITORIES_PARAMETER}" --output json)"
+          count="$(jq '.Parameter.Value | split(",") | map(select(length > 0)) | length' <<< "${parameter}")"
+
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::対象リポジトリの一覧が空です。" \
                  "tamura09/terraform の github/locals.tf で enable_renovate を true にして" \
-                 "apply すると、この変数に対象リポジトリが載ります。"
+                 "apply すると、SSM の一覧に載ります。"
             exit 1
           fi
 
-          repositories="$(jq -Rc 'split(",") | map(select(length > 0))' <<< "${RENOVATE_REPOSITORIES}")"
-          echo "対象リポジトリ数: $(jq length <<< "${repositories}")"
-          echo "repositories=${repositories}" >> "${GITHUB_OUTPUT}"
+          echo "対象リポジトリ数: ${count}"
+          echo "indexes=$(jq -nc --argjson count "${count}" '[range($count)]')" >> "${GITHUB_OUTPUT}"
+          # 番号は一覧の版とセットで意味を持つ。各ジョブが同じ版を読んだかを確かめる。
+          echo "version=$(jq '.Parameter.Version' <<< "${parameter}")" >> "${GITHUB_OUTPUT}"
 
   renovate:
-    name: Renovate (${{ matrix.repository }})
+    name: Renovate (${{ matrix.index }})
     needs: prepare
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-26.04-arm
     strategy:
       fail-fast: false
@@ -131,7 +151,7 @@ jobs:
       # 先に残りが捌ける。
       max-parallel: 6
       matrix:
-        repository: ${{ fromJSON(needs.prepare.outputs.repositories) }}
+        index: ${{ fromJSON(needs.prepare.outputs.indexes) }}
     defaults:
       run:
         shell: bash
@@ -154,6 +174,42 @@ jobs:
         with:
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
+
+      # 対象の名前は、マスクしてから環境変数に入れます。以降の step の env や Renovate の
+      # ログに出ても伏せられます。この step より前で名前を使わないでください。
+      #
+      # owner を除いた名前も必ずマスクします。短い名前では無関係な単語の一部まで伏せられて
+      # ログが読みにくくなりますが、TARGET_NAME が以降の step の env に出るためです。
+      #
+      # 一覧が prepare のあとに変わっていたら止めます。番号がずれたまま続けると、処理漏れや、
+      # 同じリポジトリを2つのジョブが触ることが起きます。次の実行が新しい一覧で処理します。
+      - name: Select the target repository
+        env:
+          INDEX: ${{ matrix.index }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          parameter="$(aws ssm get-parameter --name "${TARGET_REPOSITORIES_PARAMETER}" --output json)"
+          if [ "$(jq '.Parameter.Version' <<< "${parameter}")" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::対象リポジトリの一覧が実行中に変わりました。ワークフロー全体を実行し直してください。"
+            exit 1
+          fi
+          target="$(jq -r --argjson index "${INDEX}" \
+            '.Parameter.Value | split(",") | map(select(length > 0)) | .[$index] // empty' <<< "${parameter}")"
+
+          if ! [[ "${target}" =~ ^tamura09/([A-Za-z0-9._-]+)$ ]]; then
+            echo "::error::${INDEX} 番の対象が無いか、tamura09/<name> の形ではありません。"
+            exit 1
+          fi
+          name="${BASH_REMATCH[1]}"
+
+          echo "::add-mask::${target}"
+          echo "::add-mask::${name}"
+          {
+            echo "TARGET_REPOSITORY=${target}"
+            echo "TARGET_NAME=${name}"
+          } >> "${GITHUB_ENV}"
 
       # App の秘密鍵はリポジトリの secret には置かず、SSM から読みます。
       #
@@ -212,19 +268,6 @@ jobs:
       # 別に作って渡してください。
       #
       # token の寿命は1時間です。1回の実行がそれを超えると途中で失効します。
-      - name: Split the target name
-        id: target
-        env:
-          TARGET_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          set -euo pipefail
-
-          if ! [[ "${TARGET_REPOSITORY}" =~ ^tamura09/([A-Za-z0-9._-]+)$ ]]; then
-            echo "::error::対象は tamura09/<name> の形でなければなりません。"
-            exit 1
-          fi
-          echo "name=${BASH_REMATCH[1]}" >> "${GITHUB_OUTPUT}"
-
       - name: Mint an installation token
         id: app_token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -232,7 +275,7 @@ jobs:
           client-id: ${{ env.RENOVATE_APP_CLIENT_ID }}
           private-key: ${{ steps.app_key.outputs.private_key }}
           owner: tamura09
-          repositories: ${{ steps.target.outputs.name }}
+          repositories: ${{ env.TARGET_NAME }}
           permission-checks: read
           permission-contents: write
           permission-issues: write
@@ -247,7 +290,6 @@ jobs:
         id: reviewer
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          TARGET_REPOSITORY: ${{ matrix.repository }}
         run: |
           set -euo pipefail
 
@@ -266,10 +308,8 @@ jobs:
       # 未解決の依存 issue がある場合だけ、週次の lockfile 更新を前倒しする。
       # API の失敗はエラーにして、検査できなかった状態を「問題なし」にしない。
       - name: Check dependency security findings
-        id: security_findings
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          TARGET_REPOSITORY: ${{ matrix.repository }}
         run: |
           set -euo pipefail
 
@@ -283,7 +323,9 @@ jobs:
                      force: {enabled: true, schedule: ["at any time"], minimumReleaseAge: null,
                              prConcurrentLimit: 0, automerge: false}}]
               else [] end')"
-          echo "package_rules=${rules}" >> "${GITHUB_OUTPUT}"
+          # 未解決の脆弱性があるかどうかが分かるので、output や env には入れない
+          # (どちらも public のログに出る)。
+          printf '%s\n' "${rules}" > "${RUNNER_TEMP}/security-rules.json"
 
       # Feed the previous summary into Renovate's native body template so an
       # unchanged run does not remove it and trigger a second body edit.
@@ -293,10 +335,23 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          TARGET_REPOSITORY: ${{ matrix.repository }}
         run: |
           unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           "${RUNNER_TEMP}/lockfile-summary-venv/bin/python" scripts/lockfile_summary.py --prepare-rules
+
+      # 脆弱性があるときだけ足すルールは、設定ファイルに書いて Renovate に渡す。
+      # lockfile 更新だけを強制し、既定のブランチ名や repo 固有の設定は維持する。
+      - name: Add the security rules to the runtime config
+        env:
+          NOTES_OUTCOME: ${{ steps.lockfile_notes.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ "${NOTES_OUTCOME}" != success ]; then
+            cp config.js .renovate-runtime.cjs
+          fi
+          printf '\nmodule.exports.packageRules = [...(module.exports.packageRules ?? []), ...%s];\n' \
+            "$(cat "${RUNNER_TEMP}/security-rules.json")" >> .renovate-runtime.cjs
 
       # 4つの action の digest は Renovate 自身が追う。共有プリセットが
       # github-actions の digest 更新をグループに含めている。版は `uses:` の行末に
@@ -305,10 +360,10 @@ jobs:
       - name: Renovate
         uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
         with:
-          configurationFile: ${{ steps.lockfile_notes.outcome == 'success' && '.renovate-runtime.cjs' || 'config.js' }}
+          configurationFile: .renovate-runtime.cjs
           token: ${{ steps.app_token.outputs.token }}
         env:
-          RENOVATE_REPOSITORIES: ${{ matrix.repository }}
+          RENOVATE_REPOSITORIES: ${{ env.TARGET_REPOSITORY }}
           RENOVATE_REVIEWERS: ${{ steps.reviewer.outputs.login }}
           # 自動マージ対象の PR にも、作成時にレビューを依頼する。
           RENOVATE_ASSIGN_AUTOMERGE: 'true'
@@ -316,9 +371,6 @@ jobs:
           # slim イメージなので、terraform や npm は必要になった時点で入れる。
           # これが無いと .terraform.lock.hcl や package-lock.json を更新できない。
           RENOVATE_BINARY_SOURCE: install
-
-          # lockfile 更新だけを強制し、既定のブランチ名や repo 固有の設定は維持する。
-          RENOVATE_PACKAGE_RULES: ${{ steps.security_findings.outputs.package_rules }}
 
           RENOVATE_DRY_RUN: ${{ inputs.dry_run && 'full' || 'null' }}
           LOG_LEVEL: info
@@ -330,7 +382,6 @@ jobs:
         if: ${{ !cancelled() && !inputs.dry_run && steps.summary_dependencies.outcome == 'success' && steps.app_token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          TARGET_REPOSITORY: ${{ matrix.repository }}
         run: |
           unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           "${RUNNER_TEMP}/lockfile-summary-venv/bin/python" scripts/lockfile_summary.py
