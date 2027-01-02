@@ -92,6 +92,7 @@ jobs:
       id-token: write
     outputs:
       indexes: ${{ steps.repositories.outputs.indexes }}
+      version: ${{ steps.repositories.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -120,11 +121,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          count="$(aws ssm get-parameter \
-            --name "${TARGET_REPOSITORIES_PARAMETER}" \
-            --query 'Parameter.Value' \
-            --output text \
-            | jq -R 'split(",") | map(select(length > 0)) | length')"
+          parameter="$(aws ssm get-parameter --name "${TARGET_REPOSITORIES_PARAMETER}" --output json)"
+          count="$(jq '.Parameter.Value | split(",") | map(select(length > 0)) | length' <<< "${parameter}")"
 
           if [ "${count}" -eq 0 ]; then
             echo "::error::対象リポジトリの一覧が空です。" \
@@ -135,6 +133,8 @@ jobs:
 
           echo "対象リポジトリ数: ${count}"
           echo "indexes=$(jq -nc --argjson count "${count}" '[range($count)]')" >> "${GITHUB_OUTPUT}"
+          # 番号は一覧の版とセットで意味を持つ。各ジョブが同じ版を読んだかを確かめる。
+          echo "version=$(jq '.Parameter.Version' <<< "${parameter}")" >> "${GITHUB_OUTPUT}"
 
   renovate:
     name: Renovate (${{ matrix.index }})
@@ -178,19 +178,25 @@ jobs:
       # 対象の名前は、マスクしてから環境変数に入れます。以降の step の env や Renovate の
       # ログに出ても伏せられます。この step より前で名前を使わないでください。
       #
-      # owner を除いた名前だけのマスクは4文字以上のときに限ります。短い名前をマスクすると
-      # 無関係な単語の一部まで伏せられ、ログが読めなくなるためです。
+      # owner を除いた名前も必ずマスクします。短い名前では無関係な単語の一部まで伏せられて
+      # ログが読みにくくなりますが、TARGET_NAME が以降の step の env に出るためです。
+      #
+      # 一覧が prepare のあとに変わっていたら止めます。番号がずれたまま続けると、処理漏れや、
+      # 同じリポジトリを2つのジョブが触ることが起きます。次の実行が新しい一覧で処理します。
       - name: Select the target repository
         env:
           INDEX: ${{ matrix.index }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
 
-          target="$(aws ssm get-parameter \
-            --name "${TARGET_REPOSITORIES_PARAMETER}" \
-            --query 'Parameter.Value' \
-            --output text \
-            | jq -Rr --argjson index "${INDEX}" 'split(",") | map(select(length > 0)) | .[$index] // empty')"
+          parameter="$(aws ssm get-parameter --name "${TARGET_REPOSITORIES_PARAMETER}" --output json)"
+          if [ "$(jq '.Parameter.Version' <<< "${parameter}")" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::対象リポジトリの一覧が実行中に変わりました。ワークフロー全体を実行し直してください。"
+            exit 1
+          fi
+          target="$(jq -r --argjson index "${INDEX}" \
+            '.Parameter.Value | split(",") | map(select(length > 0)) | .[$index] // empty' <<< "${parameter}")"
 
           if ! [[ "${target}" =~ ^tamura09/([A-Za-z0-9._-]+)$ ]]; then
             echo "::error::${INDEX} 番の対象が無いか、tamura09/<name> の形ではありません。"
@@ -199,9 +205,7 @@ jobs:
           name="${BASH_REMATCH[1]}"
 
           echo "::add-mask::${target}"
-          if [ "${#name}" -ge 4 ]; then
-            echo "::add-mask::${name}"
-          fi
+          echo "::add-mask::${name}"
           {
             echo "TARGET_REPOSITORY=${target}"
             echo "TARGET_NAME=${name}"
