@@ -16,8 +16,9 @@
 #
 # 使う action はすべてコミット SHA で固定する。共有プリセットの
 # helpers:pinGitHubActionDigests で全リポジトリがそうなるが、ここは特に、
-# Renovate を有効にした全リポジトリへ書き込める token を扱うので、タグの
-# 書き換えがそのままトークンの流出になる。checkout は config.js の中身を、
+# App の秘密鍵を扱うので、タグの書き換えがそのまま鍵の流出になる。各ジョブの token は
+# 1リポジトリに絞っているが、鍵からは Renovate を有効にした全リポジトリへ書き込める
+# token を作れる。checkout は config.js の中身を、
 # configure-aws-credentials は SSM への到達手段を、create-github-app-token は
 # 秘密鍵そのものを握っている。
 #
@@ -201,13 +202,29 @@ jobs:
             echo 'AWS_SESSION_TOKEN='
           } >> "${GITHUB_ENV}"
 
-      # 秘密鍵から installation access token を作ります。owner を渡すと、この
-      # アカウントに App がインストールされているリポジトリすべてを対象にした
-      # token になります。渡さないと実行中のリポジトリだけになり、他のリポジトリを
-      # 更新できません。
+      # 秘密鍵から installation access token を作ります。token は、このジョブが処理する
+      # 1リポジトリと、Renovate に要る権限だけに絞ります。repositories を渡さないと App を
+      # 入れた全リポジトリで有効になり、lockfile の再解決で動いた第三者のコードに
+      # 読まれたときの被害が全リポジトリに広がります。
+      #
+      # 共有プリセットと pr-review の digest は public リポジトリなので、絞った token でも
+      # 読めます。別の private リポジトリに依存するものができたら、読み取り専用の token を
+      # 別に作って渡してください。
       #
       # token の寿命は1時間です。1回の実行がそれを超えると途中で失効します。
-      #
+      - name: Split the target name
+        id: target
+        env:
+          TARGET_REPOSITORY: ${{ matrix.repository }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${TARGET_REPOSITORY}" =~ ^tamura09/([A-Za-z0-9._-]+)$ ]]; then
+            echo "::error::対象は tamura09/<name> の形でなければなりません。"
+            exit 1
+          fi
+          echo "name=${BASH_REMATCH[1]}" >> "${GITHUB_OUTPUT}"
+
       - name: Mint an installation token
         id: app_token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -215,6 +232,14 @@ jobs:
           client-id: ${{ env.RENOVATE_APP_CLIENT_ID }}
           private-key: ${{ steps.app_key.outputs.private_key }}
           owner: tamura09
+          repositories: ${{ steps.target.outputs.name }}
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-vulnerability-alerts: read
+          permission-workflows: write
 
       # リポジトリごとに、人間の contributor のうちコミット数が最多の1人を選ぶ。
       # 全ページを取得し、同数なら login の昇順で決める。bot・匿名 contributor は除く。
